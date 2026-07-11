@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import torch
 import torch.nn as nn
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
+from .action_trace import describe_tensor, normalize_trace_indices, summarize_tensor
 from fastwam.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -349,7 +350,11 @@ class MoT(nn.Module):
         video_kv_cache: list[dict[str, torch.Tensor]],
         attention_mask: torch.Tensor,
         video_seq_len: int,
-    ) -> torch.Tensor:
+        *,
+        return_action_trace: bool = False,
+        trace_layers: Optional[Sequence[int]] = None,
+        trace_include_tensors: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         """Run action branch with cached video K/V instead of recomputing video tokens.
 
         Args:
@@ -364,7 +369,9 @@ class MoT(nn.Module):
             video_seq_len: Video token count `Sv` in the joint sequence prefix.
 
         Returns:
-            Updated action tokens after all layers, shape [B, Sa, D].
+            Updated action tokens after all layers, shape [B, Sa, D]. When
+            `return_action_trace=True`, also returns selected layer windows and
+            summaries of the exact first-frame video K/V tensors consumed.
         """
         if "action" not in self.mixtures:
             raise ValueError("MoT requires `action` expert for `forward_action_with_video_cache`.")
@@ -386,6 +393,18 @@ class MoT(nn.Module):
             )
         # Use the action query rows from the joint [video+action] mask.
         action_attention_mask = attention_mask[video_seq_len:total_seq_len, :total_seq_len]
+
+        if return_action_trace:
+            selected_layers = normalize_trace_indices(
+                trace_layers,
+                size=self.num_layers,
+                argument_name="trace_layers",
+            )
+            selected_layer_set = set(selected_layers)
+            layer_trace: dict[str, Any] = {}
+        else:
+            selected_layer_set = set()
+            layer_trace = {}
 
         expert = self.mixtures["action"]
         x = action_tokens
@@ -422,9 +441,42 @@ class MoT(nn.Module):
                     f"`video_kv_cache[{layer_idx}]` seq len mismatch, expected {video_seq_len}."
                 )
 
+            trace_this_layer = layer_idx in selected_layer_set
+            if trace_this_layer:
+                hidden_pre = summarize_tensor(x, include_tensor=trace_include_tensors)
+
             # Mixed attention: action queries attend to cached video K/V plus current action K/V.
             k_cat = torch.cat([k_video, k_action], dim=1)
             v_cat = torch.cat([v_video, v_action], dim=1)
+            if trace_this_layer:
+                prefix_slice = {"dim": 1, "start": 0, "stop": int(video_seq_len)}
+                source_cache = {
+                    "source": "first_frame_video_prefill",
+                    "storage_role": "source_copied_into_attention_video_prefix",
+                    "k": describe_tensor(k_video),
+                    "v": describe_tensor(v_video),
+                }
+                attention_inputs = {
+                    "consumed_by": "action_queries",
+                    "construction": "video_prefix_then_action_suffix",
+                    "operation": "torch.cat(dim=1)",
+                    "k": describe_tensor(k_cat),
+                    "v": describe_tensor(v_cat),
+                }
+                prefix_alignment = {
+                    name: {
+                        "source_field": f"source_cache.{name}",
+                        "attention_field": f"attention_inputs.{name}",
+                        "slice": dict(prefix_slice),
+                        "shape": list(source_cache[name]["shape"]),
+                        "value_alignment": "by_torch_cat_construction",
+                        "shares_source_storage": (
+                            source_cache[name]["identity"]["data_ptr"]
+                            == attention_inputs[name]["identity"]["data_ptr"]
+                        ),
+                    }
+                    for name in ("k", "v")
+                }
             mixed = self._mixed_attention(
                 q_cat=q_action,
                 k_cat=k_cat,
@@ -442,6 +494,21 @@ class MoT(nn.Module):
                 mixed_slice=mixed,
                 context_payload=action_context_payload,
             )
+            if trace_this_layer:
+                layer_trace[str(layer_idx)] = {
+                    "layer_index": layer_idx,
+                    "action_hidden": {
+                        "pre": hidden_pre,
+                        "post": summarize_tensor(x, include_tensor=trace_include_tensors),
+                    },
+                    "video_kv_attention": {
+                        "source_cache": source_cache,
+                        "attention_inputs": attention_inputs,
+                        "video_prefix_alignment": prefix_alignment,
+                    },
+                }
+        if return_action_trace:
+            return x, {"layers": layer_trace}
         return x
 
     def forward(

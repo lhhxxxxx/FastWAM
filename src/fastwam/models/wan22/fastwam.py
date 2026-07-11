@@ -8,7 +8,12 @@ from PIL import Image
 from fastwam.utils.logging_config import get_logger
 
 from .action_dit import ActionDiT
+from .action_trace import normalize_trace_indices, summarize_tensor
 from .helpers.loader import load_wan22_ti2v_5b_components
+from .helpers.state_dict_report import (
+    load_state_dict_with_report,
+    missing_state_dict_component_report,
+)
 from .mot import MoT
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
@@ -701,25 +706,38 @@ class FastWAM(torch.nn.Module):
         video_kv_cache: list[dict[str, torch.Tensor]],
         attention_mask: torch.Tensor,
         video_seq_len: int,
-    ) -> torch.Tensor:
+        return_action_trace: bool = False,
+        trace_layers: Optional[Sequence[int]] = None,
+        trace_include_tensors: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         action_pre = self.action_expert.pre_dit(
             action_tokens=latents_action,
             timestep=timestep_action,
             context=context,
             context_mask=context_mask,
         )
-        action_tokens = self.mot.forward_action_with_video_cache(
-            action_tokens=action_pre["tokens"],
-            action_freqs=action_pre["freqs"],
-            action_t_mod=action_pre["t_mod"],
-            action_context_payload={
+        forward_kwargs = {
+            "action_tokens": action_pre["tokens"],
+            "action_freqs": action_pre["freqs"],
+            "action_t_mod": action_pre["t_mod"],
+            "action_context_payload": {
                 "context": action_pre["context"],
                 "mask": action_pre["context_mask"],
             },
-            video_kv_cache=video_kv_cache,
-            attention_mask=attention_mask,
-            video_seq_len=video_seq_len,
-        )
+            "video_kv_cache": video_kv_cache,
+            "attention_mask": attention_mask,
+            "video_seq_len": video_seq_len,
+        }
+        if return_action_trace:
+            action_tokens, layer_trace = self.mot.forward_action_with_video_cache(
+                **forward_kwargs,
+                return_action_trace=True,
+                trace_layers=trace_layers,
+                trace_include_tensors=trace_include_tensors,
+            )
+            return self.action_expert.post_dit(action_tokens, action_pre), layer_trace
+
+        action_tokens = self.mot.forward_action_with_video_cache(**forward_kwargs)
         return self.action_expert.post_dit(action_tokens, action_pre)
 
     @torch.no_grad()
@@ -918,7 +936,18 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        *,
+        return_action_trace: bool = False,
+        trace_layers: Optional[Sequence[int]] = None,
+        trace_denoise_steps: Optional[Sequence[int]] = None,
+        trace_include_tensors: bool = False,
     ) -> dict[str, Any]:
+        """Denoise actions conditioned on cached K/V from the observed first frame.
+
+        Tracing is disabled by default. Trace metadata is JSON-safe unless
+        `trace_include_tensors=True`, which embeds detached CPU tensor copies.
+        A null layer or denoise-step selector records only the two endpoints.
+        """
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
@@ -1021,31 +1050,123 @@ class FastWAM(torch.nn.Module):
             video_attention_mask=attention_mask[:video_seq_len, :video_seq_len],
         )
 
+        if return_action_trace:
+            num_layers = int(self.mot.num_layers)
+            selected_layers = normalize_trace_indices(
+                trace_layers,
+                size=num_layers,
+                argument_name="trace_layers",
+            )
+            selected_steps = normalize_trace_indices(
+                trace_denoise_steps,
+                size=num_inference_steps,
+                argument_name="trace_denoise_steps",
+            )
+            selected_step_set = set(selected_steps)
+            action_trace = {
+                "schema_version": "fastwam.infer_action_trace.v1",
+                "inference_path": "infer_action",
+                "conditioning": {
+                    "type": "first_frame_video_kv_cache",
+                    "observed_video_frames": 1,
+                    "video_seq_len": video_seq_len,
+                    "video_kv_cache": {
+                        "source": "first_frame_video_prefill",
+                        "num_layers": len(video_kv_cache),
+                        "layers": {
+                            str(layer_idx): {
+                                "k": summarize_tensor(
+                                    video_kv_cache[layer_idx]["k"],
+                                    include_tensor=trace_include_tensors,
+                                ),
+                                "v": summarize_tensor(
+                                    video_kv_cache[layer_idx]["v"],
+                                    include_tensor=trace_include_tensors,
+                                ),
+                            }
+                            for layer_idx in selected_layers
+                        },
+                    },
+                },
+                "num_denoise_steps": num_inference_steps,
+                "selected_layers": selected_layers,
+                "selected_denoise_steps": selected_steps,
+                "include_tensors": bool(trace_include_tensors),
+                "denoise_steps": {},
+            }
+        else:
+            selected_layers = []
+            selected_step_set = set()
+            action_trace = None
+
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
             num_inference_steps=num_inference_steps,
             device=self.device,
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
-        for step_t_action, step_delta_action in zip(infer_timesteps_action, infer_deltas_action):
+        for step_index, (step_t_action, step_delta_action) in enumerate(
+            zip(infer_timesteps_action, infer_deltas_action)
+        ):
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
 
-            pred_action_posi = self._predict_action_noise_with_cache(
-                latents_action=latents_action,
-                timestep_action=timestep_action,
-                context=context,
-                context_mask=context_mask,
-                video_kv_cache=video_kv_cache,
-                attention_mask=attention_mask,
-                video_seq_len=video_seq_len,
-            )
+            trace_this_step = step_index in selected_step_set
+            predict_kwargs = {
+                "latents_action": latents_action,
+                "timestep_action": timestep_action,
+                "context": context,
+                "context_mask": context_mask,
+                "video_kv_cache": video_kv_cache,
+                "attention_mask": attention_mask,
+                "video_seq_len": video_seq_len,
+            }
+            if trace_this_step:
+                x_t_before = latents_action
+                pred_action_posi, layer_trace = self._predict_action_noise_with_cache(
+                    **predict_kwargs,
+                    return_action_trace=True,
+                    trace_layers=selected_layers,
+                    trace_include_tensors=trace_include_tensors,
+                )
+            else:
+                pred_action_posi = self._predict_action_noise_with_cache(**predict_kwargs)
             pred_action = pred_action_posi
 
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
 
-        return {
+            if trace_this_step:
+                action_trace["denoise_steps"][str(step_index)] = {
+                    "step_index": step_index,
+                    "scheduler": {
+                        "timestep": float(step_t_action.detach().to(dtype=torch.float32).item()),
+                        "dt": float(step_delta_action.detach().to(dtype=torch.float32).item()),
+                        "timestep_shape": list(step_t_action.shape),
+                        "dt_shape": list(step_delta_action.shape),
+                        "all_finite": bool(
+                            torch.isfinite(step_t_action).all().item()
+                            and torch.isfinite(step_delta_action).all().item()
+                        ),
+                    },
+                    "x_t": {
+                        "before": summarize_tensor(x_t_before, include_tensor=trace_include_tensors),
+                        "after": summarize_tensor(latents_action, include_tensor=trace_include_tensors),
+                    },
+                    "predicted_action": {
+                        "output": summarize_tensor(pred_action, include_tensor=trace_include_tensors),
+                        "update": summarize_tensor(
+                            latents_action - x_t_before,
+                            include_tensor=trace_include_tensors,
+                        ),
+                    },
+                    "layers": layer_trace["layers"],
+                }
+
+        output = {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
         }
+        if return_action_trace:
+            output["action_trace"] = action_trace
+        return output
 
     @torch.no_grad()
     def infer(
@@ -1097,25 +1218,62 @@ class FastWAM(torch.nn.Module):
             payload["optimizer"] = optimizer.state_dict()
         torch.save(payload, path)
 
-    def load_checkpoint(self, path, optimizer=None):
+    def load_checkpoint(self, path, optimizer=None, return_load_report: bool = False):
         payload = torch.load(path, map_location="cpu")
+        load_report = {}
         if "mot" in payload:
-            self.mot.load_state_dict(payload["mot"], strict=False)
+            report = load_state_dict_with_report(self.mot, payload["mot"], strict=False)
+            load_report["mot"] = report.to_dict()
         elif "dit" in payload:
             logger.warning("Loading legacy `dit` checkpoint into video expert only.")
-            self.video_expert.load_state_dict(payload["dit"], strict=False)
+            report = load_state_dict_with_report(self.video_expert, payload["dit"], strict=False)
+            load_report["video_expert"] = report.to_dict()
         else:
             raise ValueError(f"Checkpoint missing both `mot` and `dit` keys: {path}")
         if self.proprio_encoder is not None:
             if "proprio_encoder" in payload:
-                self.proprio_encoder.load_state_dict(payload["proprio_encoder"], strict=True)
+                report = load_state_dict_with_report(
+                    self.proprio_encoder,
+                    payload["proprio_encoder"],
+                    strict=True,
+                )
+                load_report["proprio_encoder"] = report.to_dict()
             else:
                 logger.warning("Checkpoint has no `proprio_encoder` weights; keeping current `proprio_encoder` params.")
+                report = missing_state_dict_component_report(self.proprio_encoder)
+                load_report["proprio_encoder"] = report.to_dict()
         elif "proprio_encoder" in payload:
             logger.warning("Checkpoint contains `proprio_encoder` weights but current model has `proprio_dim=None`; ignoring.")
 
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
+        for component, report_payload in load_report.items():
+            if not report_payload["checkpoint_component_present"]:
+                logger.warning(
+                    "Checkpoint component `%s` is absent: key_coverage=%.6f "
+                    "parameter_coverage=%.6f missing=%s",
+                    component,
+                    report_payload["key_coverage"],
+                    report_payload["parameter_coverage"],
+                    report_payload["missing_keys"],
+                )
+                continue
+            log = (
+                logger.warning
+                if report_payload["missing_keys"] or report_payload["unexpected_keys"]
+                else logger.info
+            )
+            log(
+                "Loaded checkpoint component `%s`: key_coverage=%.6f parameter_coverage=%.6f "
+                "missing=%s unexpected=%s",
+                component,
+                report_payload["key_coverage"],
+                report_payload["parameter_coverage"],
+                report_payload["missing_keys"],
+                report_payload["unexpected_keys"],
+            )
+        if return_load_report:
+            return payload, load_report
         return payload
 
     def forward(self, *args, **kwargs):

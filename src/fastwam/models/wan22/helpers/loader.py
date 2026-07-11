@@ -6,6 +6,7 @@ import torch
 import time
 
 from .io import ModelConfig, hash_model_file, load_state_dict
+from .state_dict_report import load_state_dict_with_report
 from .state_dict_converters import (
     wan_video_vae_state_dict_converter,
 )
@@ -117,7 +118,16 @@ def _load_registered_model(
     if state_dict_converter is not None:
         state_dict = state_dict_converter(state_dict)
 
-    model.load_state_dict(state_dict, strict=False)
+    report = load_state_dict_with_report(model, state_dict, strict=False)
+    log = logger.warning if report.missing_keys or report.unexpected_keys else logger.info
+    log(
+        "Loaded %s with key_coverage=%.6f parameter_coverage=%.6f missing=%s unexpected=%s",
+        model_name,
+        report.key_coverage,
+        report.parameter_coverage,
+        list(report.missing_keys),
+        list(report.unexpected_keys),
+    )
     model = model.to(device=device, dtype=torch_dtype)
     return model
 
