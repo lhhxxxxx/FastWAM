@@ -7,7 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
-from .action_trace import describe_tensor, normalize_trace_indices, summarize_tensor
+from .action_trace import (
+    describe_tensor,
+    dual_camera_action_query_routing,
+    normalize_trace_indices,
+    summarize_tensor,
+)
 from fastwam.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -396,6 +401,8 @@ class MoT(nn.Module):
         trace_include_tensors: bool = False,
         trace_action_query_video_value_residual_contribution: bool = False,
         trace_denoise_step: Optional[int] = None,
+        dual_camera_routing_mode: Optional[str] = None,
+        trace_video_grid_size: Optional[Sequence[int]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         """Run action branch with cached video K/V instead of recomputing video tokens.
 
@@ -456,6 +463,13 @@ class MoT(nn.Module):
                 raise ValueError(
                     "Action-query video-value contribution is locked to layer 15 and denoise step 3."
                 )
+        if dual_camera_routing_mode is not None:
+            if not return_action_trace or selected_layer_set != {0} or trace_denoise_step != 0:
+                raise ValueError(
+                    "Dual-camera action-query routing is locked to layer 0 and denoise step 0."
+                )
+            if trace_video_grid_size is None:
+                raise ValueError("Dual-camera action-query routing requires the video grid size.")
 
         expert = self.mixtures["action"]
         x = action_tokens
@@ -528,11 +542,24 @@ class MoT(nn.Module):
                     }
                     for name in ("k", "v")
                 }
+            effective_action_attention_mask = action_attention_mask
+            dual_camera_routing_trace = None
+            if dual_camera_routing_mode is not None and layer_idx == 0:
+                effective_action_attention_mask, dual_camera_routing_trace = (
+                    dual_camera_action_query_routing(
+                        q_action=q_action,
+                        k_joint=k_cat,
+                        action_attention_mask=action_attention_mask,
+                        num_heads=self.num_heads,
+                        grid_size=trace_video_grid_size,
+                        intervention_mode=dual_camera_routing_mode,
+                    )
+                )
             mixed = self._mixed_attention(
                 q_cat=q_action,
                 k_cat=k_cat,
                 v_cat=v_cat,
-                attention_mask=action_attention_mask,
+                attention_mask=effective_action_attention_mask,
             )
             if trace_action_query_video_value_residual_contribution and layer_idx == 15:
                 contribution = self._query_conditioned_video_value_residual_contribution(
@@ -591,6 +618,10 @@ class MoT(nn.Module):
                     layer_trace[str(layer_idx)]["video_kv_attention"][
                         "action_query_video_value_residual_contribution"
                     ] = contribution_trace
+                if dual_camera_routing_trace is not None:
+                    layer_trace[str(layer_idx)]["video_kv_attention"][
+                        "dual_camera_action_query_routing"
+                    ] = dual_camera_routing_trace
         if return_action_trace:
             return x, {"layers": layer_trace}
         return x

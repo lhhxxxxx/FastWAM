@@ -8,7 +8,13 @@ from PIL import Image
 from fastwam.utils.logging_config import get_logger
 
 from .action_dit import ActionDiT
-from .action_trace import normalize_trace_indices, summarize_tensor
+from .action_trace import (
+    DUAL_CAMERA_ROUTING_MODES,
+    DUAL_CAMERA_VIDEO_GRID,
+    normalize_trace_indices,
+    summarize_tensor,
+    tensor_sha256_identity,
+)
 from .helpers.loader import load_wan22_ti2v_5b_components
 from .helpers.state_dict_report import (
     load_state_dict_with_report,
@@ -711,6 +717,8 @@ class FastWAM(torch.nn.Module):
         trace_include_tensors: bool = False,
         trace_action_query_video_value_residual_contribution: bool = False,
         trace_denoise_step: Optional[int] = None,
+        dual_camera_routing_mode: Optional[str] = None,
+        trace_video_grid_size: Optional[Sequence[int]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         action_pre = self.action_expert.pre_dit(
             action_tokens=latents_action,
@@ -737,6 +745,14 @@ class FastWAM(torch.nn.Module):
                     "trace_action_query_video_value_residual_contribution": True,
                     "trace_denoise_step": trace_denoise_step,
                 }
+            if dual_camera_routing_mode is not None:
+                trace_kwargs.update(
+                    {
+                        "dual_camera_routing_mode": dual_camera_routing_mode,
+                        "trace_denoise_step": trace_denoise_step,
+                        "trace_video_grid_size": trace_video_grid_size,
+                    }
+                )
             action_tokens, layer_trace = self.mot.forward_action_with_video_cache(
                 **forward_kwargs,
                 return_action_trace=True,
@@ -951,6 +967,7 @@ class FastWAM(torch.nn.Module):
         trace_denoise_steps: Optional[Sequence[int]] = None,
         trace_include_tensors: bool = False,
         trace_action_query_video_value_residual_contribution: bool = False,
+        dual_camera_routing_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Denoise actions conditioned on cached K/V from the observed first frame.
 
@@ -970,6 +987,17 @@ class FastWAM(torch.nn.Module):
                 or action_horizon != 4
             ):
                 raise ValueError(contribution_coordinate_error)
+        dual_camera_coordinate_error = (
+            "Dual-camera action-query routing is locked to layer 0, denoise step 0, "
+            "action horizon 4, and video grid 1x7x14."
+        )
+        if dual_camera_routing_mode is not None:
+            if (
+                not return_action_trace
+                or action_horizon != 4
+                or dual_camera_routing_mode not in DUAL_CAMERA_ROUTING_MODES
+            ):
+                raise ValueError(dual_camera_coordinate_error)
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
                 "`infer_action` requires `video_attention_mask_mode='first_frame_causal'`."
@@ -1006,6 +1034,9 @@ class FastWAM(torch.nn.Module):
             device=rand_device,
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
+        initial_noise_identity = (
+            tensor_sha256_identity(latents_action) if return_action_trace else None
+        )
 
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         first_frame_latents = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
@@ -1054,6 +1085,13 @@ class FastWAM(torch.nn.Module):
             fuse_vae_embedding_in_latents=fuse_flag,
         )
         video_seq_len = int(video_pre["tokens"].shape[1])
+        video_grid_size = tuple(
+            int(value) for value in video_pre["meta"].get("grid_size", ())
+        )
+        if dual_camera_routing_mode is not None and (
+            video_grid_size != DUAL_CAMERA_VIDEO_GRID or video_seq_len != 98
+        ):
+            raise ValueError(dual_camera_coordinate_error)
         attention_mask = self._build_mot_attention_mask(
             video_seq_len=video_seq_len,
             action_seq_len=latents_action.shape[1],
@@ -1088,6 +1126,10 @@ class FastWAM(torch.nn.Module):
                 selected_layers != [15] or selected_steps != [3]
             ):
                 raise ValueError(contribution_coordinate_error)
+            if dual_camera_routing_mode is not None and (
+                selected_layers != [0] or selected_steps != [0]
+            ):
+                raise ValueError(dual_camera_coordinate_error)
             action_trace = {
                 "schema_version": "fastwam.infer_action_trace.v1",
                 "inference_path": "infer_action",
@@ -1114,6 +1156,7 @@ class FastWAM(torch.nn.Module):
                     },
                 },
                 "num_denoise_steps": num_inference_steps,
+                "initial_noise_identity": initial_noise_identity,
                 "selected_layers": selected_layers,
                 "selected_denoise_steps": selected_steps,
                 "include_tensors": bool(trace_include_tensors),
@@ -1128,6 +1171,17 @@ class FastWAM(torch.nn.Module):
                     "layer": 15,
                     "denoise_step": 3,
                     "kernel_weights_semantics": "not_exposed_or_claimed",
+                }
+            if dual_camera_routing_mode is not None:
+                action_trace["dual_camera_action_query_routing"] = {
+                    "enabled": True,
+                    "interface_family": (
+                        "fastwam_layer0_step0_dual_camera_action_query_routing"
+                    ),
+                    "layer": 0,
+                    "denoise_step": 0,
+                    "video_grid": list(DUAL_CAMERA_VIDEO_GRID),
+                    "intervention_mode": dual_camera_routing_mode,
                 }
         else:
             selected_layers = []
@@ -1166,6 +1220,8 @@ class FastWAM(torch.nn.Module):
                         trace_action_query_video_value_residual_contribution
                     ),
                     trace_denoise_step=step_index,
+                    dual_camera_routing_mode=dual_camera_routing_mode,
+                    trace_video_grid_size=video_grid_size,
                 )
             else:
                 pred_action_posi = self._predict_action_noise_with_cache(**predict_kwargs)

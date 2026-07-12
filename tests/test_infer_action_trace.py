@@ -5,6 +5,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from fastwam.models.wan22.action_trace import (
+    dual_camera_action_query_routing,
+    dual_camera_video_token_indices,
+    tensor_sha256_identity,
+)
 from fastwam.models.wan22.fastwam import FastWAM
 from fastwam.models.wan22.mot import MoT
 
@@ -201,6 +206,7 @@ def test_trace_off_does_not_pass_trace_controls_into_deployed_cache_forward():
         assert "trace_layers" not in names
         assert "trace_include_tensors" not in names
         assert "trace_action_query_video_value_residual_contribution" not in names
+        assert "dual_camera_routing_mode" not in names
 
 
 def test_query_conditioned_video_value_contribution_is_bias_free_and_additive():
@@ -448,3 +454,166 @@ def test_trace_selected_layer_filtering_and_optional_tensor_capture():
     assert "tensor" not in source_cache["k"]
     assert "tensor" not in attention_inputs["k"]
     assert trace["denoise_steps"]["1"]["x_t"]["before"]["tensor"].device.type == "cpu"
+
+
+def test_dual_camera_indices_are_interleaved_49_token_half_grids():
+    indices = dual_camera_video_token_indices((1, 7, 14))
+
+    assert indices["agent"] == [14 * row + col for row in range(7) for col in range(7)]
+    assert indices["wrist"] == [
+        14 * row + col for row in range(7) for col in range(7, 14)
+    ]
+    assert len(indices["agent"]) == len(indices["wrist"]) == 49
+    assert set(indices["agent"]).isdisjoint(indices["wrist"])
+    assert sorted(indices["agent"] + indices["wrist"]) == list(range(98))
+    assert indices["agent"] != list(range(49))
+
+    with pytest.raises(ValueError, match="1x7x14"):
+        dual_camera_video_token_indices((1, 14, 7))
+
+
+def test_tensor_sha256_identity_supports_exact_bfloat16_storage_bytes():
+    value = torch.tensor([[1.0, -2.0]], dtype=torch.bfloat16)
+
+    identity = tensor_sha256_identity(value)
+
+    assert identity["shape"] == [1, 2]
+    assert identity["dtype"] == "bfloat16"
+    assert len(identity["sha256"]) == 64
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_agent", "expected_wrist", "expected_suffix"),
+    (
+        ("none", 49 / 102, 49 / 102, 4 / 102),
+        ("block_wrist", 49 / 53, 0.0, 4 / 53),
+        ("block_agent", 0.0, 49 / 53, 4 / 53),
+    ),
+)
+def test_dual_camera_routing_reports_scalar_mass_and_equal_cardinality_masks(
+    mode,
+    expected_agent,
+    expected_wrist,
+    expected_suffix,
+):
+    q_action = torch.zeros(1, 4, 4)
+    k_joint = torch.zeros(1, 102, 4)
+    base_mask = torch.ones(4, 102, dtype=torch.bool)
+
+    effective_mask, trace = dual_camera_action_query_routing(
+        q_action=q_action,
+        k_joint=k_joint,
+        action_attention_mask=base_mask,
+        num_heads=2,
+        grid_size=(1, 7, 14),
+        intervention_mode=mode,
+    )
+
+    assert trace["coordinate"] == {
+        "layer": 0,
+        "denoise_step": 0,
+        "recipient": "action_queries",
+        "video_grid": [1, 7, 14],
+    }
+    assert trace["camera_token_indices"]["agent"] == [
+        14 * row + col for row in range(7) for col in range(7)
+    ]
+    assert trace["camera_token_indices"]["wrist"] == [
+        14 * row + col for row in range(7) for col in range(7, 14)
+    ]
+    assert trace["mask"]["blocked_token_count"] == (0 if mode == "none" else 49)
+    assert trace["mask"]["agent_token_count"] == 49
+    assert trace["mask"]["wrist_token_count"] == 49
+    assert trace["attention_mass"]["agent"] == pytest.approx(expected_agent)
+    assert trace["attention_mass"]["wrist"] == pytest.approx(expected_wrist)
+    assert trace["attention_mass"]["action_suffix"] == pytest.approx(expected_suffix)
+    assert trace["attention_mass"]["total"] == pytest.approx(1.0)
+    assert trace["attention_mass"]["all_finite"] is True
+    if mode == "none":
+        assert effective_mask is base_mask
+    else:
+        assert effective_mask is not base_mask
+        blocked = (
+            trace["camera_token_indices"]["wrist"]
+            if mode == "block_wrist"
+            else trace["camera_token_indices"]["agent"]
+        )
+        assert not effective_mask[:, blocked].any()
+
+
+def _configure_dual_camera_grid(model):
+    def pre_dit(**kwargs):
+        del kwargs
+        return {
+            "tokens": torch.arange(196, dtype=torch.float32).reshape(1, 98, 2),
+            "freqs": torch.zeros(98, 1, 2),
+            "t_mod": torch.zeros(1, 6, 2),
+            "context": torch.zeros(1, 1, 2),
+            "context_mask": torch.ones(1, 98, 1, dtype=torch.bool),
+            "meta": {"grid_size": (1, 7, 14), "tokens_per_frame": 98},
+        }
+
+    model.video_expert.pre_dit = pre_dit
+    return model
+
+
+def test_layer0_step0_dual_camera_explicit_none_has_exact_parity_and_noise_identity():
+    model = _configure_dual_camera_grid(_build_model(stable_post=True))
+    common = {
+        "prompt": None,
+        "input_image": torch.zeros(3, 224, 448),
+        "action_horizon": 4,
+        "context": torch.zeros(1, 1, 2),
+        "context_mask": torch.ones(1, 1, dtype=torch.bool),
+        "num_inference_steps": 2,
+        "seed": 7,
+    }
+
+    baseline = model.infer_action(**common)
+    explicit_none = model.infer_action(
+        **common,
+        return_action_trace=True,
+        trace_layers=[0],
+        trace_denoise_steps=[0],
+        dual_camera_routing_mode="none",
+    )
+
+    assert torch.equal(baseline["action"], explicit_none["action"])
+    assert torch.isfinite(explicit_none["action"]).all()
+    identity = explicit_none["action_trace"]["initial_noise_identity"]
+    assert identity["shape"] == [1, 4, 2]
+    assert identity["dtype"] == "float32"
+    assert len(identity["sha256"]) == 64
+    routing = explicit_none["action_trace"]["denoise_steps"]["0"]["layers"]["0"][
+        "video_kv_attention"
+    ]["dual_camera_action_query_routing"]
+    assert routing["intervention_mode"] == "none"
+    assert routing["mask"]["blocked_token_count"] == 0
+    assert routing["attention_mass"]["all_finite"] is True
+
+
+@pytest.mark.parametrize("mode", ("block_wrist", "block_agent"))
+def test_layer0_step0_dual_camera_active_masks_have_finite_action_output(mode):
+    model = _configure_dual_camera_grid(_build_model(stable_post=True))
+
+    output = model.infer_action(
+        prompt=None,
+        input_image=torch.zeros(3, 224, 448),
+        action_horizon=4,
+        context=torch.zeros(1, 1, 2),
+        context_mask=torch.ones(1, 1, dtype=torch.bool),
+        num_inference_steps=2,
+        seed=7,
+        return_action_trace=True,
+        trace_layers=[0],
+        trace_denoise_steps=[0],
+        dual_camera_routing_mode=mode,
+    )
+
+    assert torch.isfinite(output["action"]).all()
+    routing = output["action_trace"]["denoise_steps"]["0"]["layers"]["0"][
+        "video_kv_attention"
+    ]["dual_camera_action_query_routing"]
+    assert routing["intervention_mode"] == mode
+    assert routing["mask"]["blocked_token_count"] == 49
+    assert routing["attention_mass"]["wrist" if mode == "block_wrist" else "agent"] == 0.0
