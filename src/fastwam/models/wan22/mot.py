@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
 from .action_trace import describe_tensor, normalize_trace_indices, summarize_tensor
@@ -96,6 +97,45 @@ class MoT(nn.Module):
                 use_reentrant=False,
             )
         return _forward(q_cat, k_cat, v_cat)
+
+    def _query_conditioned_video_value_residual_contribution(
+        self,
+        *,
+        block,
+        q_action: torch.Tensor,
+        k_joint: torch.Tensor,
+        v_video: torch.Tensor,
+        v_action: torch.Tensor,
+        action_attention_mask: torch.Tensor,
+        gate_msa: torch.Tensor,
+    ) -> torch.Tensor:
+        """Recompute the video-V-only additive action residual contribution.
+
+        Keys remain joint so the softmax normalization is identical to the
+        deployed attention coordinate. The action value suffix is zeroed, and
+        the shared output-projection bias is deliberately excluded so it is not
+        attributed to either source family.
+        """
+        if k_joint.shape[1] != v_video.shape[1] + v_action.shape[1]:
+            raise ValueError(
+                "Joint key length must equal video plus action value lengths for contribution tracing."
+            )
+        video_only_values = torch.cat(
+            [v_video, torch.zeros_like(v_action)],
+            dim=1,
+        )
+        mixed_video = self._mixed_attention(
+            q_cat=q_action,
+            k_cat=k_joint,
+            v_cat=video_only_values,
+            attention_mask=action_attention_mask,
+        )
+        projected_video = F.linear(
+            mixed_video,
+            block.self_attn.o.weight,
+            bias=None,
+        )
+        return gate_msa * projected_video
 
     @staticmethod
     def _apply_expert_post_block(
@@ -354,6 +394,8 @@ class MoT(nn.Module):
         return_action_trace: bool = False,
         trace_layers: Optional[Sequence[int]] = None,
         trace_include_tensors: bool = False,
+        trace_action_query_video_value_residual_contribution: bool = False,
+        trace_denoise_step: Optional[int] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         """Run action branch with cached video K/V instead of recomputing video tokens.
 
@@ -405,6 +447,15 @@ class MoT(nn.Module):
         else:
             selected_layer_set = set()
             layer_trace = {}
+        if trace_action_query_video_value_residual_contribution:
+            if not return_action_trace or not trace_include_tensors:
+                raise ValueError(
+                    "Action-query video-value contribution requires tensor-bearing action tracing."
+                )
+            if selected_layer_set != {15} or trace_denoise_step != 3:
+                raise ValueError(
+                    "Action-query video-value contribution is locked to layer 15 and denoise step 3."
+                )
 
         expert = self.mixtures["action"]
         x = action_tokens
@@ -483,6 +534,35 @@ class MoT(nn.Module):
                 v_cat=v_cat,
                 attention_mask=action_attention_mask,
             )
+            if trace_action_query_video_value_residual_contribution and layer_idx == 15:
+                contribution = self._query_conditioned_video_value_residual_contribution(
+                    block=block,
+                    q_action=q_action,
+                    k_joint=k_cat,
+                    v_video=v_video,
+                    v_action=v_action,
+                    action_attention_mask=action_attention_mask,
+                    gate_msa=gate_msa,
+                ).to(dtype=torch.float32)
+                contribution_trace = {
+                    "interface_family": (
+                        "fastwam_layer15_action_query_video_value_residual_contribution"
+                    ),
+                    "coordinate": {
+                        "layer": 15,
+                        "denoise_step": 3,
+                        "recipient": "action_queries",
+                        "source": "first_frame_video_value_cache",
+                        "joint_key_normalization": True,
+                        "action_value_suffix": "zeroed_for_additive_decomposition",
+                        "output_projection": "bias_free_o_weight",
+                        "residual_gate": "gate_msa",
+                    },
+                    "tensor": summarize_tensor(
+                        contribution,
+                        include_tensor=True,
+                    ),
+                }
             x = self._apply_post_with_optional_checkpoint(
                 block=block,
                 residual_x=residual_x,
@@ -507,6 +587,10 @@ class MoT(nn.Module):
                         "video_prefix_alignment": prefix_alignment,
                     },
                 }
+                if trace_action_query_video_value_residual_contribution and layer_idx == 15:
+                    layer_trace[str(layer_idx)]["video_kv_attention"][
+                        "action_query_video_value_residual_contribution"
+                    ] = contribution_trace
         if return_action_trace:
             return x, {"layers": layer_trace}
         return x

@@ -1,6 +1,7 @@
 import json
 import types
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -9,21 +10,30 @@ from fastwam.models.wan22.mot import MoT
 
 
 class _TinyExpert(nn.Module):
-    def __init__(self, *, action_dim=None):
+    def __init__(self, *, action_dim=None, num_layers=3):
         super().__init__()
-        self.blocks = nn.ModuleList([nn.Identity(), nn.Identity(), nn.Identity()])
+        self.blocks = nn.ModuleList([_TinyBlock() for _ in range(num_layers)])
         self.num_heads = 1
         self.attn_head_dim = 2
         self.use_gradient_checkpointing = False
         self.action_dim = action_dim
 
 
+class _TinyBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = types.SimpleNamespace(o=nn.Linear(2, 2))
+        with torch.no_grad():
+            self.self_attn.o.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+            self.self_attn.o.bias.copy_(torch.tensor([5.0, 7.0]))
+
+
 class _TinyVideoExpert(_TinyExpert):
     video_attention_mask_mode = "first_frame_causal"
     fuse_vae_embedding_in_latents = False
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, num_layers=3):
+        super().__init__(num_layers=num_layers)
 
     def pre_dit(self, **kwargs):
         del kwargs
@@ -43,8 +53,8 @@ class _TinyVideoExpert(_TinyExpert):
 
 
 class _TinyActionExpert(_TinyExpert):
-    def __init__(self):
-        super().__init__(action_dim=2)
+    def __init__(self, *, num_layers=3):
+        super().__init__(action_dim=2, num_layers=num_layers)
 
     def pre_dit(self, action_tokens, timestep, context, context_mask):
         del context_mask
@@ -67,9 +77,9 @@ class _TinyVAE(nn.Module):
         return [torch.ones(2, 1, 1, 1)]
 
 
-def _build_model():
-    video = _TinyVideoExpert()
-    action = _TinyActionExpert()
+def _build_model(*, num_layers=3, stable_post=False):
+    video = _TinyVideoExpert(num_layers=num_layers)
+    action = _TinyActionExpert(num_layers=num_layers)
     mot = MoT({"video": video, "action": action}, mot_checkpoint_mixed_attn=False)
 
     def build_io(self, expert, block, x, freqs, t_mod):
@@ -115,7 +125,7 @@ def _build_model():
 
     def post(self, residual_x, mixed_slice, **kwargs):
         del self, kwargs
-        return residual_x + mixed_slice
+        return residual_x if stable_post else residual_x + mixed_slice
 
     mot._build_expert_attention_io = types.MethodType(build_io, mot)
     mot.prefill_video_cache = types.MethodType(prefill, mot)
@@ -190,6 +200,141 @@ def test_trace_off_does_not_pass_trace_controls_into_deployed_cache_forward():
         assert "return_action_trace" not in names
         assert "trace_layers" not in names
         assert "trace_include_tensors" not in names
+        assert "trace_action_query_video_value_residual_contribution" not in names
+
+
+def test_query_conditioned_video_value_contribution_is_bias_free_and_additive():
+    video = _TinyVideoExpert()
+    action = _TinyActionExpert()
+    mot = MoT({"video": video, "action": action}, mot_checkpoint_mixed_attn=False)
+    block = action.blocks[0]
+    q_action = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
+    k_video = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
+    k_action = torch.tensor([[[1.0, 1.0], [-1.0, 1.0]]])
+    v_video = torch.tensor([[[2.0, 1.0], [1.0, 3.0]]])
+    v_action = torch.tensor([[[4.0, 2.0], [2.0, 5.0]]])
+    k_joint = torch.cat([k_video, k_action], dim=1)
+    v_joint = torch.cat([v_video, v_action], dim=1)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    gate = torch.tensor([[[0.5, 1.5]]])
+
+    contribution = mot._query_conditioned_video_value_residual_contribution(
+        block=block,
+        q_action=q_action,
+        k_joint=k_joint,
+        v_video=v_video,
+        v_action=v_action,
+        action_attention_mask=mask,
+        gate_msa=gate,
+    )
+    mixed_full = mot._mixed_attention(q_action, k_joint, v_joint, mask)
+    mixed_action = mot._mixed_attention(
+        q_action,
+        k_joint,
+        torch.cat([torch.zeros_like(v_video), v_action], dim=1),
+        mask,
+    )
+    action_contribution = gate * torch.nn.functional.linear(
+        mixed_action, block.self_attn.o.weight, bias=None
+    )
+    full_update = gate * block.self_attn.o(mixed_full)
+    shared_bias = gate * block.self_attn.o.bias
+
+    torch.testing.assert_close(
+        full_update,
+        contribution + action_contribution + shared_bias,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    assert contribution.shape == (1, 2, 2)
+    assert torch.isfinite(contribution).all()
+
+
+def test_layer15_step3_contribution_trace_is_default_off_and_exact_action_noop():
+    model = _build_model(num_layers=16, stable_post=True)
+    kwargs = {
+        "prompt": None,
+        "input_image": torch.zeros(3, 16, 16),
+        "action_horizon": 4,
+        "context": torch.zeros(1, 1, 2),
+        "context_mask": torch.ones(1, 1, dtype=torch.bool),
+        "num_inference_steps": 4,
+        "seed": 7,
+    }
+
+    baseline = model.infer_action(**kwargs)
+    ordinary_trace = model.infer_action(
+        **kwargs,
+        return_action_trace=True,
+        trace_layers=[15],
+        trace_denoise_steps=[3],
+        trace_include_tensors=True,
+    )
+    contribution_trace = model.infer_action(
+        **kwargs,
+        return_action_trace=True,
+        trace_layers=[15],
+        trace_denoise_steps=[3],
+        trace_include_tensors=True,
+        trace_action_query_video_value_residual_contribution=True,
+    )
+
+    assert torch.equal(baseline["action"], ordinary_trace["action"])
+    assert torch.equal(baseline["action"], contribution_trace["action"])
+    ordinary_attention = ordinary_trace["action_trace"]["denoise_steps"]["3"][
+        "layers"
+    ]["15"]["video_kv_attention"]
+    assert "action_query_video_value_residual_contribution" not in ordinary_attention
+    traced = contribution_trace["action_trace"]
+    assert traced["action_query_video_value_residual_contribution"] == {
+        "enabled": True,
+        "interface_family": "fastwam_layer15_action_query_video_value_residual_contribution",
+        "layer": 15,
+        "denoise_step": 3,
+        "kernel_weights_semantics": "not_exposed_or_claimed",
+    }
+    summary = traced["denoise_steps"]["3"]["layers"]["15"][
+        "video_kv_attention"
+    ]["action_query_video_value_residual_contribution"]
+    assert summary["interface_family"] == (
+        "fastwam_layer15_action_query_video_value_residual_contribution"
+    )
+    assert summary["coordinate"] == {
+        "layer": 15,
+        "denoise_step": 3,
+        "recipient": "action_queries",
+        "source": "first_frame_video_value_cache",
+        "joint_key_normalization": True,
+        "action_value_suffix": "zeroed_for_additive_decomposition",
+        "output_projection": "bias_free_o_weight",
+        "residual_gate": "gate_msa",
+    }
+    assert summary["tensor"]["shape"] == [1, 4, 2]
+    assert summary["tensor"]["all_finite"] is True
+    assert summary["tensor"]["tensor"].dtype == torch.float32
+
+
+def test_contribution_trace_rejects_any_coordinate_other_than_layer15_step3_horizon4():
+    model = _build_model(num_layers=16, stable_post=True)
+    common = {
+        "prompt": None,
+        "input_image": torch.zeros(3, 16, 16),
+        "action_horizon": 4,
+        "context": torch.zeros(1, 1, 2),
+        "context_mask": torch.ones(1, 1, dtype=torch.bool),
+        "num_inference_steps": 4,
+        "seed": 7,
+        "return_action_trace": True,
+        "trace_include_tensors": True,
+        "trace_action_query_video_value_residual_contribution": True,
+    }
+    for mutation in (
+        {"trace_layers": [14], "trace_denoise_steps": [3]},
+        {"trace_layers": [15], "trace_denoise_steps": [2]},
+        {"trace_layers": [15], "trace_denoise_steps": [3], "action_horizon": 3},
+    ):
+        with pytest.raises(ValueError, match="layer 15.*step 3.*horizon 4"):
+            model.infer_action(**dict(common, **mutation))
 
 
 def test_trace_default_selection_is_bounded_to_layer_and_step_endpoints():

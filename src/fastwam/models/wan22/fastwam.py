@@ -709,6 +709,8 @@ class FastWAM(torch.nn.Module):
         return_action_trace: bool = False,
         trace_layers: Optional[Sequence[int]] = None,
         trace_include_tensors: bool = False,
+        trace_action_query_video_value_residual_contribution: bool = False,
+        trace_denoise_step: Optional[int] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         action_pre = self.action_expert.pre_dit(
             action_tokens=latents_action,
@@ -729,11 +731,18 @@ class FastWAM(torch.nn.Module):
             "video_seq_len": video_seq_len,
         }
         if return_action_trace:
+            trace_kwargs = {}
+            if trace_action_query_video_value_residual_contribution:
+                trace_kwargs = {
+                    "trace_action_query_video_value_residual_contribution": True,
+                    "trace_denoise_step": trace_denoise_step,
+                }
             action_tokens, layer_trace = self.mot.forward_action_with_video_cache(
                 **forward_kwargs,
                 return_action_trace=True,
                 trace_layers=trace_layers,
                 trace_include_tensors=trace_include_tensors,
+                **trace_kwargs,
             )
             return self.action_expert.post_dit(action_tokens, action_pre), layer_trace
 
@@ -941,6 +950,7 @@ class FastWAM(torch.nn.Module):
         trace_layers: Optional[Sequence[int]] = None,
         trace_denoise_steps: Optional[Sequence[int]] = None,
         trace_include_tensors: bool = False,
+        trace_action_query_video_value_residual_contribution: bool = False,
     ) -> dict[str, Any]:
         """Denoise actions conditioned on cached K/V from the observed first frame.
 
@@ -949,6 +959,17 @@ class FastWAM(torch.nn.Module):
         A null layer or denoise-step selector records only the two endpoints.
         """
         self.eval()
+        contribution_coordinate_error = (
+            "Action-query video-value contribution is locked to layer 15, "
+            "denoise step 3, and action horizon 4."
+        )
+        if trace_action_query_video_value_residual_contribution:
+            if (
+                not return_action_trace
+                or not trace_include_tensors
+                or action_horizon != 4
+            ):
+                raise ValueError(contribution_coordinate_error)
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
                 "`infer_action` requires `video_attention_mask_mode='first_frame_causal'`."
@@ -1063,6 +1084,10 @@ class FastWAM(torch.nn.Module):
                 argument_name="trace_denoise_steps",
             )
             selected_step_set = set(selected_steps)
+            if trace_action_query_video_value_residual_contribution and (
+                selected_layers != [15] or selected_steps != [3]
+            ):
+                raise ValueError(contribution_coordinate_error)
             action_trace = {
                 "schema_version": "fastwam.infer_action_trace.v1",
                 "inference_path": "infer_action",
@@ -1094,6 +1119,16 @@ class FastWAM(torch.nn.Module):
                 "include_tensors": bool(trace_include_tensors),
                 "denoise_steps": {},
             }
+            if trace_action_query_video_value_residual_contribution:
+                action_trace["action_query_video_value_residual_contribution"] = {
+                    "enabled": True,
+                    "interface_family": (
+                        "fastwam_layer15_action_query_video_value_residual_contribution"
+                    ),
+                    "layer": 15,
+                    "denoise_step": 3,
+                    "kernel_weights_semantics": "not_exposed_or_claimed",
+                }
         else:
             selected_layers = []
             selected_step_set = set()
@@ -1127,6 +1162,10 @@ class FastWAM(torch.nn.Module):
                     return_action_trace=True,
                     trace_layers=selected_layers,
                     trace_include_tensors=trace_include_tensors,
+                    trace_action_query_video_value_residual_contribution=(
+                        trace_action_query_video_value_residual_contribution
+                    ),
+                    trace_denoise_step=step_index,
                 )
             else:
                 pred_action_posi = self._predict_action_noise_with_cache(**predict_kwargs)
