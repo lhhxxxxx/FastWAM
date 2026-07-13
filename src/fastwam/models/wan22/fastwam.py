@@ -589,7 +589,13 @@ class FastWAM(torch.nn.Module):
         context_mask: torch.Tensor,
         fuse_vae_embedding_in_latents: bool,
         gt_action: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        future_stream_transplant: Optional[dict[str, Any]] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        dict[str, Any],
+    ]:
         video_pre = self.video_expert.pre_dit(
             x=latents_video,
             timestep=timestep_video,
@@ -605,6 +611,49 @@ class FastWAM(torch.nn.Module):
             context_mask=context_mask,
         )
 
+        mot_transplant = None
+        donor_video_pre = None
+        if future_stream_transplant is not None:
+            donor_latents_video = future_stream_transplant.get("donor_latents_video")
+            donor_context = future_stream_transplant.get("donor_context")
+            donor_context_mask = future_stream_transplant.get("donor_context_mask")
+            if donor_latents_video is None or donor_context is None or donor_context_mask is None:
+                raise ValueError(
+                    "Full-path future-stream transplant requires donor latents, context, and context mask."
+                )
+            donor_video_pre = self.video_expert.pre_dit(
+                x=donor_latents_video,
+                timestep=timestep_video,
+                context=donor_context,
+                context_mask=donor_context_mask,
+                action=None,
+                fuse_vae_embedding_in_latents=fuse_vae_embedding_in_latents,
+            )
+            if donor_video_pre["tokens"].shape != video_pre["tokens"].shape:
+                raise ValueError(
+                    "Donor and recipient future-stream token shapes must match exactly; "
+                    f"recipient={tuple(video_pre['tokens'].shape)}, "
+                    f"donor={tuple(donor_video_pre['tokens'].shape)}."
+                )
+            donor_tokens_per_frame = int(donor_video_pre["meta"]["tokens_per_frame"])
+            recipient_tokens_per_frame = int(video_pre["meta"]["tokens_per_frame"])
+            if donor_tokens_per_frame != recipient_tokens_per_frame:
+                raise ValueError(
+                    "Donor and recipient future-stream frame blocks must match exactly; "
+                    f"recipient={recipient_tokens_per_frame}, donor={donor_tokens_per_frame}."
+                )
+            mot_transplant = {
+                "arm": future_stream_transplant["arm"],
+                "video_tokens_per_frame": recipient_tokens_per_frame,
+                "donor_video_tokens": donor_video_pre["tokens"],
+                "donor_video_freqs": donor_video_pre["freqs"],
+                "donor_video_t_mod": donor_video_pre["t_mod"],
+                "donor_video_context_payload": {
+                    "context": donor_video_pre["context"],
+                    "mask": donor_video_pre["context_mask"],
+                },
+            }
+
         attention_mask = self._build_mot_attention_mask(
             video_seq_len=video_pre["tokens"].shape[1],
             action_seq_len=action_pre["tokens"].shape[1],
@@ -612,7 +661,7 @@ class FastWAM(torch.nn.Module):
             device=video_pre["tokens"].device,
         )
 
-        tokens_out = self.mot(
+        mot_output = self.mot(
             embeds_all={
                 "video": video_pre["tokens"],
                 "action": action_pre["tokens"],
@@ -636,10 +685,23 @@ class FastWAM(torch.nn.Module):
                 "video": video_pre["t_mod"],
                 "action": action_pre["t_mod"],
             },
+            future_stream_transplant=mot_transplant,
         )
+
+        if mot_transplant is None:
+            tokens_out = mot_output
+            transplant_trace = None
+        else:
+            tokens_out, transplant_trace = mot_output
 
         pred_video = self.video_expert.post_dit(tokens_out["video"], video_pre)
         pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
+        if mot_transplant is not None:
+            pred_donor_video = self.video_expert.post_dit(
+                tokens_out["donor_video"],
+                donor_video_pre,
+            )
+            return pred_video, pred_action, pred_donor_video, transplant_trace
         return pred_video, pred_action
 
     @torch.no_grad()

@@ -18,6 +18,16 @@ from fastwam.utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 
+FUTURE_STREAM_TRANSPLANT_ARMS = (
+    "identity",
+    "ordered_donor",
+    "time_reversed_donor",
+    "source_only",
+    "full_donor",
+    "rescue",
+)
+
+
 class MoT(nn.Module):
     def __init__(
         self,
@@ -102,6 +112,81 @@ class MoT(nn.Module):
                 use_reentrant=False,
             )
         return _forward(q_cat, k_cat, v_cat)
+
+    @staticmethod
+    def _full_path_future_video_kv_transplant(
+        *,
+        recipient_k: torch.Tensor,
+        recipient_v: torch.Tensor,
+        donor_k: Optional[torch.Tensor],
+        donor_v: Optional[torch.Tensor],
+        tokens_per_frame: int,
+        arm: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the video K/V prefix consumed only by action-query rows."""
+        if arm not in FUTURE_STREAM_TRANSPLANT_ARMS:
+            raise ValueError(
+                f"Unknown future-stream transplant arm {arm!r}; "
+                f"expected one of {FUTURE_STREAM_TRANSPLANT_ARMS}."
+            )
+        if recipient_k.shape != recipient_v.shape:
+            raise ValueError("Recipient future-stream K/V shapes must match.")
+        if recipient_k.ndim != 3:
+            raise ValueError(
+                "Recipient future-stream K/V must be [B, video_tokens, hidden], "
+                f"got {tuple(recipient_k.shape)}."
+            )
+        video_seq_len = int(recipient_k.shape[1])
+        if tokens_per_frame <= 0 or video_seq_len % tokens_per_frame != 0:
+            raise ValueError(
+                "Future-stream token layout must contain equal frame-major blocks; "
+                f"got video_seq_len={video_seq_len}, tokens_per_frame={tokens_per_frame}."
+            )
+        if video_seq_len <= tokens_per_frame:
+            raise ValueError("Future-stream transplant requires at least one future latent frame.")
+
+        # The identity arm must reuse the native tensors. Re-running attention with
+        # an equivalent prefix can select a different fused-kernel execution path.
+        if arm == "identity":
+            return recipient_k, recipient_v
+        if donor_k is None or donor_v is None:
+            raise ValueError(f"Future-stream transplant arm {arm!r} requires donor video K/V.")
+        if donor_k.shape != recipient_k.shape or donor_v.shape != recipient_v.shape:
+            raise ValueError(
+                "Donor and recipient future-stream K/V shapes must match exactly; "
+                f"recipient={tuple(recipient_k.shape)}, donor_k={tuple(donor_k.shape)}, "
+                f"donor_v={tuple(donor_v.shape)}."
+            )
+
+        source = slice(0, tokens_per_frame)
+        future = slice(tokens_per_frame, video_seq_len)
+        if arm in {"ordered_donor", "rescue"}:
+            return (
+                torch.cat([recipient_k[:, source], donor_k[:, future]], dim=1),
+                torch.cat([recipient_v[:, source], donor_v[:, future]], dim=1),
+            )
+        if arm == "source_only":
+            return (
+                torch.cat([donor_k[:, source], recipient_k[:, future]], dim=1),
+                torch.cat([donor_v[:, source], recipient_v[:, future]], dim=1),
+            )
+        if arm == "full_donor":
+            return donor_k, donor_v
+
+        batch, _, hidden = donor_k.shape
+        future_frames = video_seq_len // tokens_per_frame - 1
+
+        def _reverse_future(tensor: torch.Tensor) -> torch.Tensor:
+            source_block = tensor[:, source]
+            future_blocks = tensor[:, future].reshape(
+                batch,
+                future_frames,
+                tokens_per_frame,
+                hidden,
+            )
+            return torch.cat([source_block, future_blocks.flip(1).flatten(1, 2)], dim=1)
+
+        return _reverse_future(donor_k), _reverse_future(donor_v)
 
     def _query_conditioned_video_value_residual_contribution(
         self,
@@ -633,6 +718,7 @@ class MoT(nn.Module):
         freqs_all: Dict[str, torch.Tensor],
         context_all: Dict[str, Optional[dict]],
         t_mod_all: Dict[str, torch.Tensor],
+        future_stream_transplant: Optional[dict[str, Any]] = None,
     ):
         missing = [k for k in self.expert_order if k not in embeds_all]
         if missing:
@@ -650,12 +736,43 @@ class MoT(nn.Module):
             raise ValueError(f"`attention_mask` must be square, got shape {tuple(attention_mask.shape)}")
 
         tokens_all = {k: v for k, v in embeds_all.items()}
+        transplant_arm: Optional[str] = None
+        donor_video_tokens: Optional[torch.Tensor] = None
+        transplant_trace: dict[str, Any] = {}
+        if future_stream_transplant is not None:
+            transplant_arm = str(future_stream_transplant.get("arm"))
+            if transplant_arm not in FUTURE_STREAM_TRANSPLANT_ARMS:
+                raise ValueError(
+                    f"Unknown future-stream transplant arm {transplant_arm!r}; "
+                    f"expected one of {FUTURE_STREAM_TRANSPLANT_ARMS}."
+                )
+            if set(self.expert_order) != {"video", "action"}:
+                raise ValueError(
+                    "Full-path future-stream transplant requires exactly video and action experts."
+                )
+            tokens_per_frame = int(future_stream_transplant.get("video_tokens_per_frame", 0))
+            donor_video_tokens = future_stream_transplant.get("donor_video_tokens")
+            if transplant_arm != "identity" and donor_video_tokens is None:
+                raise ValueError(f"Future-stream transplant arm {transplant_arm!r} requires donor video tokens.")
+            if donor_video_tokens is not None and donor_video_tokens.shape != tokens_all["video"].shape:
+                raise ValueError(
+                    "Donor and recipient video token shapes must match exactly; "
+                    f"recipient={tuple(tokens_all['video'].shape)}, "
+                    f"donor={tuple(donor_video_tokens.shape)}."
+                )
+            transplant_trace = {
+                "hook_name": "full_path_future_video_kv_transplant",
+                "arm": transplant_arm,
+                "identity_exact": transplant_arm == "identity",
+                "layers": {},
+            }
 
         for layer_idx in range(self.num_layers):
             q_chunks = []
             k_chunks = []
             v_chunks = []
             cached = {}
+            attention_io = {}
             seq_lens = []
 
             for name in self.expert_order:
@@ -696,6 +813,48 @@ class MoT(nn.Module):
                     "gate_mlp": gate_mlp,
                     "use_gradient_checkpointing": use_gradient_checkpointing,
                 }
+                attention_io[name] = {"q": q, "k": k, "v": v}
+
+            donor_io = None
+            if donor_video_tokens is not None:
+                video_expert = self.mixtures["video"]
+                video_block = video_expert.blocks[layer_idx]
+                (
+                    donor_q,
+                    donor_k,
+                    donor_v,
+                    donor_residual_x,
+                    donor_gate_msa,
+                    donor_shift_mlp,
+                    donor_scale_mlp,
+                    donor_gate_mlp,
+                    donor_use_gradient_checkpointing,
+                ) = self._build_expert_attention_io(
+                    expert=video_expert,
+                    block=video_block,
+                    x=donor_video_tokens,
+                    freqs=future_stream_transplant["donor_video_freqs"],
+                    t_mod=future_stream_transplant["donor_video_t_mod"],
+                )
+                donor_io = {"k": donor_k, "v": donor_v}
+                video_seq_len = int(tokens_all["video"].shape[1])
+                donor_mixed = self._mixed_attention(
+                    q_cat=donor_q,
+                    k_cat=donor_k,
+                    v_cat=donor_v,
+                    attention_mask=attention_mask[:video_seq_len, :video_seq_len],
+                )
+                donor_video_tokens = self._apply_post_with_optional_checkpoint(
+                    block=video_block,
+                    residual_x=donor_residual_x,
+                    gate_msa=donor_gate_msa,
+                    shift_mlp=donor_shift_mlp,
+                    scale_mlp=donor_scale_mlp,
+                    gate_mlp=donor_gate_mlp,
+                    use_gradient_checkpointing=donor_use_gradient_checkpointing,
+                    mixed_slice=donor_mixed,
+                    context_payload=future_stream_transplant.get("donor_video_context_payload"),
+                )
 
             # 3. concat all tokens for mixed attention
             q_cat = torch.cat(q_chunks, dim=1)
@@ -710,6 +869,82 @@ class MoT(nn.Module):
                 )
 
             mixed = self._mixed_attention(q_cat=q_cat, k_cat=k_cat, v_cat=v_cat, attention_mask=attention_mask)
+
+            if transplant_arm is not None and transplant_arm != "identity":
+                recipient_video_k = attention_io["video"]["k"]
+                recipient_video_v = attention_io["video"]["v"]
+                transplanted_video_k, transplanted_video_v = self._full_path_future_video_kv_transplant(
+                    recipient_k=recipient_video_k,
+                    recipient_v=recipient_video_v,
+                    donor_k=None if donor_io is None else donor_io["k"],
+                    donor_v=None if donor_io is None else donor_io["v"],
+                    tokens_per_frame=tokens_per_frame,
+                    arm=transplant_arm,
+                )
+                video_offset = sum(
+                    seq_len
+                    for name, seq_len in zip(self.expert_order, seq_lens)
+                    if name != "video" and self.expert_order.index(name) < self.expert_order.index("video")
+                )
+                action_offset = sum(
+                    seq_len
+                    for name, seq_len in zip(self.expert_order, seq_lens)
+                    if self.expert_order.index(name) < self.expert_order.index("action")
+                )
+                video_seq_len = int(attention_io["video"]["q"].shape[1])
+                action_seq_len = int(attention_io["action"]["q"].shape[1])
+                if video_offset != 0:
+                    raise ValueError("Full-path future-stream transplant requires video tokens to be the prefix.")
+                transplanted_k_chunks = [
+                    transplanted_video_k if name == "video" else attention_io[name]["k"]
+                    for name in self.expert_order
+                ]
+                transplanted_v_chunks = [
+                    transplanted_video_v if name == "video" else attention_io[name]["v"]
+                    for name in self.expert_order
+                ]
+                transplanted_action_mixed = self._mixed_attention(
+                    q_cat=attention_io["action"]["q"],
+                    k_cat=torch.cat(transplanted_k_chunks, dim=1),
+                    v_cat=torch.cat(transplanted_v_chunks, dim=1),
+                    attention_mask=attention_mask[
+                        action_offset : action_offset + action_seq_len,
+                        :,
+                    ],
+                )
+                native_action_mixed = mixed[:, action_offset : action_offset + action_seq_len]
+                mixed = torch.cat(
+                    [
+                        mixed[:, :action_offset],
+                        transplanted_action_mixed,
+                        mixed[:, action_offset + action_seq_len :],
+                    ],
+                    dim=1,
+                )
+                future_start = tokens_per_frame
+                transplant_trace["layers"][str(layer_idx)] = {
+                    "future_k_delta_l2": float(
+                        torch.linalg.vector_norm(
+                            (transplanted_video_k[:, future_start:] - recipient_video_k[:, future_start:]).float()
+                        ).item()
+                    ),
+                    "future_v_delta_l2": float(
+                        torch.linalg.vector_norm(
+                            (transplanted_video_v[:, future_start:] - recipient_video_v[:, future_start:]).float()
+                        ).item()
+                    ),
+                    "action_mediation_l2": float(
+                        torch.linalg.vector_norm(
+                            (transplanted_action_mixed - native_action_mixed).float()
+                        ).item()
+                    ),
+                }
+            elif transplant_arm == "identity":
+                transplant_trace["layers"][str(layer_idx)] = {
+                    "future_k_delta_l2": 0.0,
+                    "future_v_delta_l2": 0.0,
+                    "action_mediation_l2": 0.0,
+                }
 
             start = 0
             for name, seq_len in zip(self.expert_order, seq_lens):
@@ -735,4 +970,8 @@ class MoT(nn.Module):
                 tokens_all[name] = updated_tokens
                 start = end
 
+        if transplant_arm is not None:
+            if donor_video_tokens is not None:
+                tokens_all["donor_video"] = donor_video_tokens
+            return tokens_all, transplant_trace
         return tokens_all
