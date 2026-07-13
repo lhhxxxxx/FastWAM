@@ -62,6 +62,12 @@ def _kv(values):
     return torch.tensor(values, dtype=torch.float32).reshape(1, -1, 1)
 
 
+def _masked_mixed(q_cat, k_cat, v_cat, attention_mask):
+    weights = attention_mask.to(dtype=q_cat.dtype)
+    weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1.0)
+    return q_cat + torch.einsum("qk,bkd->bqd", weights, k_cat + v_cat)
+
+
 @pytest.mark.parametrize(
     ("arm", "expected"),
     [
@@ -102,8 +108,8 @@ def _build_mot():
         return x, x + 10, x + 20, x, scalar, scalar, scalar, scalar, False
 
     def mixed(self, q_cat, k_cat, v_cat, attention_mask):
-        del self, attention_mask
-        return q_cat + k_cat.mean(dim=1, keepdim=True) + v_cat.mean(dim=1, keepdim=True)
+        del self
+        return _masked_mixed(q_cat, k_cat, v_cat, attention_mask)
 
     def post(self, residual_x, mixed_slice, **kwargs):
         del self, kwargs
@@ -126,8 +132,8 @@ def _build_joint_model():
         return x, x + 10, x + 20, x, scalar, scalar, scalar, scalar, False
 
     def mixed(self, q_cat, k_cat, v_cat, attention_mask):
-        del self, attention_mask
-        return q_cat + k_cat.mean(dim=1, keepdim=True) + v_cat.mean(dim=1, keepdim=True)
+        del self
+        return _masked_mixed(q_cat, k_cat, v_cat, attention_mask)
 
     def post(self, residual_x, mixed_slice, **kwargs):
         del self, kwargs
@@ -150,9 +156,12 @@ def _build_joint_model():
 def _forward(mot, transplant=None):
     video = _kv(range(6))
     action = _kv([20, 21])
+    attention_mask = torch.zeros(8, 8, dtype=torch.bool)
+    attention_mask[:6, :6] = True
+    attention_mask[6:, :] = True
     return mot(
         embeds_all={"video": video, "action": action},
-        attention_mask=torch.ones(8, 8, dtype=torch.bool),
+        attention_mask=attention_mask,
         freqs_all={"video": torch.empty(0), "action": torch.empty(0)},
         context_all={"video": None, "action": None},
         t_mod_all={"video": torch.empty(0), "action": torch.empty(0)},
